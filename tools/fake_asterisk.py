@@ -1,0 +1,96 @@
+"""Утас, Asterisk-гүйгээр турших хэрэгсэл.
+
+Жинхэнэ Asterisk шиг AudioSocket-оор холбогдож, таны WAV бичлэгийг
+"харилцагчийн яриа" болгон илгээгээд, AI-ийн хариултыг WAV болгон хадгална.
+
+Бичлэгээ 8кГц mono болгох:
+    ffmpeg -i minii_asuult.m4a -ar 8000 -ac 1 -sample_fmt s16 question.wav
+
+Ажиллуулах:
+    python tools/fake_asterisk.py question.wav --out reply.wav
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import time
+import uuid
+import wave
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from voiceop.audiosocket import (  # noqa: E402
+    FRAME_BYTES, KIND_AUDIO, KIND_HANGUP, KIND_UUID, encode_frame, read_frame,
+)
+
+SILENCE = b"\x00" * FRAME_BYTES
+
+
+def load_wav(path: str) -> bytes:
+    with wave.open(path, "rb") as w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (8000, 1, 2):
+            raise SystemExit("WAV нь 8000Hz, mono, 16-bit байх ёстой (ffmpeg зааврыг үзнэ үү)")
+        return w.readframes(w.getnframes())
+
+
+async def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("wav", nargs="*", help="Харилцагчийн ярианы WAV (дарааллаар)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=9092)
+    ap.add_argument("--out", default="reply.wav")
+    ap.add_argument("--greet-wait", type=float, default=6.0, help="Мэндчилгээг сонсох хугацаа")
+    ap.add_argument("--reply-wait", type=float, default=10.0, help="Хариулт хүлээх хугацаа")
+    args = ap.parse_args()
+
+    reader, writer = await asyncio.open_connection(args.host, args.port)
+    writer.write(encode_frame(KIND_UUID, uuid.uuid4().bytes))
+    received = bytearray()
+    done = asyncio.Event()
+
+    async def recv() -> None:
+        try:
+            while True:
+                f = await read_frame(reader)
+                if f.kind == KIND_AUDIO:
+                    received.extend(f.payload)
+                elif f.kind == KIND_HANGUP:
+                    print("AI утсаа таслав")
+                    break
+        except asyncio.IncompleteReadError:
+            pass
+        done.set()
+
+    async def send_for(pcm: bytes) -> None:
+        """Жинхэнэ утас шиг 20мс тутамд нэг frame илгээнэ."""
+        t = time.monotonic()
+        for i in range(0, len(pcm), FRAME_BYTES):
+            if done.is_set():
+                return
+            writer.write(encode_frame(KIND_AUDIO, pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")))
+            t += 0.02
+            await asyncio.sleep(max(0, t - time.monotonic()))
+
+    rx = asyncio.create_task(recv())
+    await send_for(SILENCE * int(args.greet_wait / 0.02))
+    for path in args.wav:
+        print(f"→ илгээж байна: {path}")
+        await send_for(load_wav(path))
+        await send_for(SILENCE * int(args.reply_wait / 0.02))
+    if not done.is_set():
+        writer.write(encode_frame(KIND_HANGUP))
+        await writer.drain()
+    writer.close()
+    await asyncio.wait_for(rx, 5)
+
+    with wave.open(args.out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(bytes(received))
+    print(f"AI-ийн хариулт хадгалагдлаа: {args.out} ({len(received) / 16000:.1f} сек)")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

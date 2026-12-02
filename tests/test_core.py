@@ -1,0 +1,215 @@
+"""API түлхүүргүйгээр ажиллах тестүүд: протокол, хуваагч, тоглуулагч, бүтэн дуудлагын урсгал."""
+import asyncio
+import dataclasses
+import time
+import uuid
+
+import pytest
+
+from voiceop import call_session as cs
+from voiceop.audiosocket import (
+    FRAME_BYTES, KIND_AUDIO, KIND_HANGUP, KIND_UUID, AudioPlayer, encode_frame, read_frame,
+)
+from voiceop.config import settings
+from voiceop.llm import ToolCall
+from voiceop.text_chunker import SentenceChunker, clean
+
+
+# ---------------------------------------------------------------- protocol
+def test_frame_roundtrip():
+    async def go():
+        r = asyncio.StreamReader()
+        u = uuid.uuid4()
+        r.feed_data(encode_frame(KIND_UUID, u.bytes) + encode_frame(KIND_AUDIO, b"\x01" * 320)
+                    + encode_frame(KIND_HANGUP))
+        f1, f2, f3 = [await read_frame(r) for _ in range(3)]
+        assert f1.uuid == str(u)
+        assert (f2.kind, len(f2.payload)) == (KIND_AUDIO, 320)
+        assert (f3.kind, f3.payload) == (KIND_HANGUP, b"")
+    asyncio.run(go())
+
+
+# ---------------------------------------------------------------- chunker
+def test_chunker_sentences_and_early_first_chunk():
+    c = SentenceChunker()
+    out = []
+    for tok in ["За, ", "ойлголоо. ", "Манай ажлын цаг ", "есөн цагаас эхэлнэ. ", "Өөр асуух"]:
+        out += c.push(tok)
+    out += c.flush()
+    assert out == ["За, ойлголоо.", "Манай ажлын цаг есөн цагаас эхэлнэ.", "Өөр асуух"]
+
+
+def test_chunker_comma_split_for_long_first_chunk():
+    c = SentenceChunker(first_min=20)
+    out = c.push("Тийм ээ, манай салбар Сүхбаатар дүүрэгт, ")
+    assert out and out[0].endswith(",")
+
+
+def test_clean_markdown():
+    assert clean("**Сайн** байна уу\n- нэг") == "Сайн байна уу нэг"
+
+
+# ---------------------------------------------------------------- player
+def test_player_paces_and_clears():
+    async def go():
+        sent = []
+        p = AudioPlayer(sent.append)
+        p.start()
+        done = []
+        p.play(b"\x01" * FRAME_BYTES * 10, on_done=lambda: done.append(1))
+        t = time.monotonic()
+        await p.wait_idle()
+        el = time.monotonic() - t
+        assert len(sent) == 10 and done == [1]
+        assert 0.15 < el < 0.4, el          # 10 × 20мс ≈ 0.2 сек
+        p.play(b"\x01" * FRAME_BYTES * 100)
+        await asyncio.sleep(0.1)
+        p.clear()                           # barge-in
+        await asyncio.sleep(0.1)
+        assert len(sent) < 25 and not p.is_playing
+        await p.stop()
+    asyncio.run(go())
+
+
+def test_player_filler_goes_before_pending_segment():
+    async def go():
+        sent = []
+        p = AudioPlayer(sent.append)
+        p.start()
+        seg = p.open_segment()               # TTS хүлээж буй өгүүлбэр
+        p.play(b"\x07" * FRAME_BYTES, front=True)
+        await asyncio.sleep(0.06)
+        assert sent and sent[0][3:4] == b"\x07"
+        seg.feed(b"\x02" * FRAME_BYTES)
+        seg.close()
+        p.poke()
+        await p.wait_idle()
+        assert sent[-1][3:4] == b"\x02"
+        await p.stop()
+    asyncio.run(go())
+
+
+# ------------------------------------------------------- full call flow
+class FakeSTT:
+    inst = None
+
+    def __init__(self, cfg, http, on_partial, on_final):
+        self.on_partial, self.on_final = on_partial, on_final
+        self.bytes = 0
+        FakeSTT.inst = self
+
+    async def connect(self): pass
+    async def send_audio(self, pcm): self.bytes += len(pcm)
+    async def close(self): pass
+
+
+class FakeTTS:
+    async def stream(self, text, previous_text=""):
+        for _ in range(5):  # өгүүлбэр бүр 5 × 20мс
+            await asyncio.sleep(0.005)
+            yield b"\x05" * FRAME_BYTES
+
+
+class FakeCache:
+    async def get(self, text): return b"\x09" * FRAME_BYTES * 3
+
+
+class FakeBrain:
+    def __init__(self, script): self.script, self.calls = script, []
+
+    async def respond(self, messages):
+        self.calls.append([dict(m) for m in messages])
+        for ev in self.script.pop(0):
+            await asyncio.sleep(0.01)
+            yield ev
+
+
+def run_call(script, scenario, tmp_path):
+    async def go():
+        cfg = dataclasses.replace(settings, transcripts_dir=tmp_path, idle_reprompt=60, filler_after=5)
+        cs.ScribeRealtimeSTT = FakeSTT
+        brain = FakeBrain(script)
+        routes = {}
+        result = {}
+
+        async def handle(r, w):
+            s = cs.CallSession(cfg, r, w, None, brain, FakeTTS(), FakeCache(), routes)
+            result["s"] = s
+            await s.run()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        call_id = uuid.uuid4()
+        w.write(encode_frame(KIND_UUID, call_id.bytes))
+        got = {"audio": 0, "hangup": False}
+
+        async def recv():
+            try:
+                while True:
+                    f = await read_frame(r)
+                    if f.kind == KIND_AUDIO: got["audio"] += 1
+                    if f.kind == KIND_HANGUP:
+                        got["hangup"] = True
+                        return
+            except asyncio.IncompleteReadError:
+                return
+
+        rx = asyncio.create_task(recv())
+        await asyncio.sleep(0.15)
+        await scenario(result["s"], w)
+        await asyncio.wait_for(rx, 5)
+        w.close()
+        server.close()
+        return result["s"], brain, routes, got, str(call_id)
+    return asyncio.run(go())
+
+
+def test_full_call_answer_then_transfer(tmp_path):
+    script = [
+        ["За, ойлголоо. ", "Манай ажлын цаг есөн цагаас эхэлнэ."],
+        ["Таныг ажилтан руу холбож байна.", ToolCall("t1", "transfer_to_human", {"reason": "гомдол"})],
+    ]
+
+    async def scenario(s, w):
+        w.write(encode_frame(KIND_AUDIO, b"\0" * FRAME_BYTES))
+        await asyncio.sleep(0.05)
+        await FakeSTT.inst.on_final("Ажлын цаг хэд вэ?")
+        await asyncio.sleep(0.6)
+        await FakeSTT.inst.on_final("Хүнтэй ярья")
+
+    s, brain, routes, got, cid = run_call(script, scenario, tmp_path)
+    assert got["hangup"] and routes[cid] == "transfer"
+    assert FakeSTT.inst.bytes == FRAME_BYTES
+    roles = [m["role"] for m in s.messages]
+    assert roles == ["user", "assistant", "user", "assistant", "user", "assistant"]
+    assert "есөн цагаас" in s.messages[3]["content"]
+    assert (tmp_path / f"{cid}.jsonl").exists()
+
+
+def test_barge_in_records_only_heard_part(tmp_path):
+    long_answer = [f"Өгүүлбэр {i}. " for i in range(10)]
+    script = [long_answer, ["За, хэлээрэй.", ToolCall("t", "end_call", {"summary": "x"})]]
+
+    async def scenario(s, w):
+        await FakeSTT.inst.on_final("Хүргэлтийн талаар")
+        await asyncio.sleep(0.35)                  # хэдхэн өгүүлбэр л тоглогдоно
+        await FakeSTT.inst.on_partial("за")        # backchannel — таслахгүй
+        assert s.player.is_playing
+        await FakeSTT.inst.on_partial("Үгүй ээ, хүлээ")
+        assert not s.player.is_playing             # barge-in
+        await FakeSTT.inst.on_final("Үгүй ээ, хүлээ")
+
+    s, brain, routes, got, cid = run_call(script, scenario, tmp_path)
+    interrupted = s.messages[3]["content"]
+    assert "харилцагч яриаг таслав" in interrupted
+    assert "Өгүүлбэр 9" not in interrupted
+    assert routes[cid] == "hangup" and got["hangup"]
+    # Хоёр дахь хүсэлтэд Claude тасалдсан хариултыг харсан байх ёстой
+    assert "таслав" in brain.calls[1][-2]["content"]
+
+
+def test_backchannel_detection():
+    assert cs.is_backchannel("За.")
+    assert cs.is_backchannel("Тийм ээ")
+    assert not cs.is_backchannel("Захиалга")

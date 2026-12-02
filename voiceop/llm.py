@@ -1,0 +1,89 @@
+"""Ярианы тархи: Claude, стриминг горимоор + хэрэгслүүд (tool use)."""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import AsyncIterator, Union
+
+from anthropic import AsyncAnthropic
+
+from .config import Settings
+
+log = logging.getLogger("llm")
+
+TOOLS = [
+    {
+        "name": "transfer_to_human",
+        "description": (
+            "Дуудлагыг хүн оператор руу шилжүүлнэ. Харилцагч хүнтэй ярих хүсэлт гаргасан, "
+            "гомдол/маргаантай асуудал, эсвэл мэдлэгийн санд хариулт байхгүй үед ашигла. "
+            "Дуудахаасаа өмнө 'Таныг ажилтан руу холбож байна' гэх мэтээр хэлсэн байх ёстой."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"reason": {"type": "string", "description": "Шилжүүлэх шалтгаан, товч"}},
+            "required": ["reason"],
+        },
+    },
+    {
+        "name": "end_call",
+        "description": (
+            "Харилцагч баяртай гэж хэлсэн эсвэл асуудал бүрэн шийдэгдсэн үед дуудлагыг дуусгана. "
+            "Дуудахаасаа өмнө эелдгээр баяртай гэж хэлсэн байх ёстой."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"summary": {"type": "string", "description": "Дуудлагын товч хураангуй"}},
+            "required": ["summary"],
+        },
+    },
+]
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    input: dict
+
+
+Event = Union[str, ToolCall]
+
+
+def build_system_prompt(cfg: Settings) -> str:
+    base = cfg.prompt_file.read_text(encoding="utf-8")
+    knowledge = []
+    if cfg.knowledge_dir.exists():
+        for p in sorted(cfg.knowledge_dir.glob("*.md")):
+            text = re.sub(r"<!--.*?-->", "", p.read_text(encoding="utf-8"), flags=re.S).strip()
+            knowledge.append(f"## {p.stem}\n{text}")
+    return (
+        base.replace("{OPERATOR_NAME}", cfg.operator_name)
+        .replace("{COMPANY_NAME}", cfg.company_name)
+        .replace("{KNOWLEDGE}", "\n\n".join(knowledge) or "(мэдлэгийн сан хоосон)")
+    )
+
+
+class Brain:
+    def __init__(self, cfg: Settings):
+        self.cfg = cfg
+        self.client = AsyncAnthropic(api_key=cfg.anthropic_api_key)
+        self.system = build_system_prompt(cfg)
+
+    async def respond(self, messages: list[dict]) -> AsyncIterator[Event]:
+        """Текстийн хэсгүүд (str), дараа нь шаардлагатай бол ToolCall-ууд гаргана."""
+        async with self.client.messages.stream(
+            model=self.cfg.llm_model,
+            max_tokens=self.cfg.llm_max_tokens,
+            # Системийн промптыг кэшлэвэл дуудлага бүрт хурдан, хямд болно
+            system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
+            messages=messages,
+            tools=TOOLS,
+        ) as stream:
+            async for text in stream.text_stream:
+                yield text
+            final = await stream.get_final_message()
+        for block in final.content:
+            if block.type == "tool_use":
+                yield ToolCall(block.id, block.name, dict(block.input))
