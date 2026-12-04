@@ -43,7 +43,7 @@ class Settings:
     tts_similarity: float = _float("TTS_SIMILARITY", 0.8)
     tts_style: float = _float("TTS_STYLE", 0.15)
     tts_speed: float = _float("TTS_SPEED", 1.0)
-    stt_model: str = _env("STT_MODEL", "scribe_v2_realtime")
+    stt_model: str = _env("STT_MODEL", "scribe_v3_live")
     language: str = _env("LANGUAGE", "mn")
     # Хэрэглэгч хэдэн секунд чимээгүй болоход ээлж дууссанд тооцох вэ
     end_of_turn_silence: float = _float("END_OF_TURN_SILENCE", 0.6)

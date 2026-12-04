@@ -341,3 +341,14 @@ def test_mixed_script_words_transliterated():
     from voiceop.text_chunker import fix_mixed_script
     assert fix_mixed_script("тоотод байрladag.") == "тоотод байрладаг."
     assert fix_mixed_script("Magic Finance програм, Office 2019") == "Magic Finance програм, Office 2019"
+
+
+def test_stale_partial_after_commit_ignored():
+    from voiceop.stt import is_stale_partial
+    last = "Танай оффис хаана байрладаг вэ?"
+    assert is_stale_partial("Танай", last)
+    assert is_stale_partial("Танай офис хаана б", last)   # бичлэг зөрсөн ч хуучин
+    assert is_stale_partial("танай оффис хаана байрладаг вэ", last)
+    assert not is_stale_partial("Дансны дугаар", last)
+    assert not is_stale_partial("Танай оффис хаана байрладаг вэ? Бас утас", last)
+    assert not is_stale_partial("Танай", "")
