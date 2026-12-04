@@ -68,6 +68,9 @@ class Settings:
     prompt_file: Path = ROOT / _env("PROMPT_FILE", "prompts/system_mn.md")
     knowledge_dir: Path = ROOT / _env("KNOWLEDGE_DIR", "knowledge")
     transcripts_dir: Path = ROOT / _env("TRANSCRIPTS_DIR", "transcripts")
+    # Харилцагчийн дууг transcripts/<uuid>.wav болгон хадгалах (яриа танилтыг шинжлэх, тохируулах).
+    # Анхдагчаар унтраалттай — бодит харилцагчийн яриаг бичихэд тэдний зөвшөөрөл шаардлагатай.
+    record_calls: bool = _env("RECORD_CALLS", "0").lower() in ("1", "true", "yes")
 
     def greeting_text(self) -> str:
         return self.greeting.format(company=self.company_name, name=self.operator_name)

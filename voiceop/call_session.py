@@ -15,6 +15,7 @@ import json
 import logging
 import random
 import time
+import wave
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -183,11 +184,14 @@ class CallSession:
         self._log("bot", greeting)
         self.player.play(greet_pcm)
 
+        self.recording: bytearray | None = bytearray() if self.cfg.record_calls else None
         watchdog = asyncio.create_task(self._watchdog())
         try:
             while not self.closing:
                 frame = await read_frame(self.reader)
                 if frame.kind == KIND_AUDIO:
+                    if self.recording is not None:
+                        self.recording.extend(frame.payload)
                     await self.stt.send_audio(frame.payload)
                 elif frame.kind == KIND_DTMF:
                     await self.on_dtmf(frame.payload.decode(errors="ignore"))
@@ -209,9 +213,21 @@ class CallSession:
             await self.stt.close()
             if not self.writer.is_closing():
                 self.writer.close()
+            if self.recording:
+                self._save_recording()
             log.info("Дуудлага дууслаа %s (%.0f сек, өгүүлбэр дундах дуу тасалдал: %d удаа, %.0fмс)",
                      self.uuid, time.monotonic() - self.started,
                      self.player.underflows, self.player.underflow_ms)
+
+    def _save_recording(self) -> None:
+        path = self.cfg.transcripts_dir / f"{self.uuid}.wav"
+        try:
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+                w.writeframes(bytes(self.recording))
+            log.info("Харилцагчийн дууг хадгаллаа: %s", path)
+        except OSError as e:
+            log.warning("Бичлэг хадгалж чадсангүй: %s", e)
 
     # --------------------------------------------------------- STT events
     def _bot_busy(self) -> bool:
