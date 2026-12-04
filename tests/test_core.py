@@ -304,3 +304,25 @@ def test_tts_stall_is_cut_and_retried_only_before_audio():
 
     n, audio = asyncio.run(go())
     assert n == 2 and len(audio) == 160
+
+
+def test_numbers_verbalized_for_tts():
+    from voiceop.numbers import verbalize
+    assert verbalize("Утас 7712-6060.") == "Утас далан долоо, арван хоёр, жаран, жаран."
+    assert verbalize("88113225") == "наян найм, арван нэг, гучин хоёр, хорин тав"
+    assert verbalize("утас 9905 1020") == "утас ерэн ес, тэг тав, арван, хорин"
+    assert verbalize("Данс 5926008106") == "Данс тав, ес, хоёр, зургаа, тэг, тэг, найм, нэг, тэг, зургаа"
+    assert verbalize("500,000₮ ба 2024 он") == "500,000₮ ба 2024 он"   # үнэ, он хөндөгдөхгүй
+    assert clean("Манай утас: 7712-6060.") == "Манай утас: далан долоо, арван хоёр, жаран, жаран."
+
+
+def test_contact_placeholders_spoken():
+    assert clean("Манай утас [[УТАС]], данс [[ДАНС]].") == (
+        "Манай утас далан долоо, арван хоёр, жаран, жаран, "
+        "данс тав, ес, хоёр, зургаа, тэг, тэг, найм, нэг, тэг, зургаа.")
+
+
+def test_mixed_script_words_transliterated():
+    from voiceop.text_chunker import fix_mixed_script
+    assert fix_mixed_script("тоотод байрladag.") == "тоотод байрладаг."
+    assert fix_mixed_script("Magic Finance програм, Office 2019") == "Magic Finance програм, Office 2019"

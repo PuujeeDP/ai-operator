@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+from .numbers import verbalize
+
 _SENTENCE_END = re.compile(r"([.!?…]+)(\s+|$)")
 _SOFT_BREAK = re.compile(r"[,;:—–]\s")
 
@@ -56,8 +58,36 @@ class SentenceChunker:
         return None
 
 
+_LAT2CYR = {
+    "sh": "ш", "ch": "ч", "ts": "ц", "kh": "х", "ya": "я", "yo": "ё", "yu": "ю", "ai": "ай",
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "э", "f": "ф", "g": "г", "h": "х", "i": "и",
+    "j": "ж", "k": "к", "l": "л", "m": "м", "n": "н", "o": "о", "p": "п", "q": "к", "r": "р",
+    "s": "с", "t": "т", "u": "у", "v": "в", "w": "в", "x": "х", "y": "й", "z": "з",
+}
+_LAT_RUN = re.compile(r"[a-z]+", re.I)
+_MIXED = re.compile(r"\w*(?:[а-яёөү][a-z]|[a-z][а-яёөү])\w*", re.I)
+
+
+def _translit(m: re.Match) -> str:
+    s, out, i = m.group(0).lower(), [], 0
+    while i < len(s):
+        two = s[i:i + 2]
+        if two in _LAT2CYR:
+            out.append(_LAT2CYR[two]); i += 2
+        else:
+            out.append(_LAT2CYR.get(s[i], s[i])); i += 1
+    return "".join(out)
+
+
+def fix_mixed_script(text: str) -> str:
+    """LLM хааяа "байрladag" гэж кирилл, латин холино — латин хэсгийг кирилл болгоно."""
+    return _MIXED.sub(lambda m: _LAT_RUN.sub(_translit, m.group(0)), text)
+
+
 def clean(text: str) -> str:
     """Утсаар уншихад хэрэггүй markdown тэмдэгтүүдийг арилгана."""
+    text = verbalize(text)  # утас, дансны дугаарыг дуудах үг болгоно ([[…]]-г арилгахаас өмнө)
+    text = fix_mixed_script(text)
     text = re.sub(r"<[^>]*>", "", text)  # дотоод XML таг дуугаар уншигдахгүй
     text = re.sub(r"[*_#`>\[\]]", "", text)
     text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)

@@ -8,6 +8,12 @@
 
 Ажиллуулах:
     python tools/fake_asterisk.py question.wav --out reply.wav
+
+Бүтэн ярианы бичлэг (харилцагч + бот, бодит цаг хугацаагаар) хийх:
+    python tools/fake_asterisk.py q1.wav q2.wav --record call.wav
+
+--reply-wait нь дээд хязгаар: бот ярьж дуусаад --gap секунд чимээгүй болмогц
+дараагийн асуултыг илгээнэ (жинхэнэ харилцагч шиг).
 """
 from __future__ import annotations
 
@@ -41,7 +47,10 @@ async def main() -> None:
     ap.add_argument("--port", type=int, default=9092)
     ap.add_argument("--out", default="reply.wav")
     ap.add_argument("--greet-wait", type=float, default=6.0, help="Мэндчилгээг сонсох хугацаа")
-    ap.add_argument("--reply-wait", type=float, default=10.0, help="Хариулт хүлээх хугацаа")
+    ap.add_argument("--reply-wait", type=float, default=10.0, help="Хариулт хүлээх дээд хугацаа")
+    ap.add_argument("--gap", type=float, default=1.0,
+                    help="Бот ярьж дуусаад ийм удаан чимээгүй болмогц дараагийн асуултыг хэлнэ")
+    ap.add_argument("--record", help="Хоёр талын яриаг нэг WAV-д хольж бичих")
     args = ap.parse_args()
 
     reader, writer = await asyncio.open_connection(args.host, args.port)
@@ -50,6 +59,9 @@ async def main() -> None:
     done = asyncio.Event()
     waiting_since: list[float] = []   # харилцагч ярьж дууссан мөч
     latencies: list[float] = []
+    t_start = time.monotonic()
+    timeline: list[tuple[float, bytes]] = []   # (секунд, PCM) — хоёр талын бичлэг
+    last_rx = [0.0]                              # ботын сүүлийн дуут frame-ийн цаг
 
     async def recv() -> None:
         try:
@@ -57,6 +69,10 @@ async def main() -> None:
                 f = await read_frame(reader)
                 if f.kind == KIND_AUDIO:
                     received.extend(f.payload)
+                    now = time.monotonic()
+                    timeline.append((now - t_start, f.payload))
+                    if any(f.payload):
+                        last_rx[0] = now
                     if waiting_since and max(abs(int.from_bytes(f.payload[i:i + 2], "little", signed=True))
                                              for i in range(0, len(f.payload), 2)) > 500:
                         lat = time.monotonic() - waiting_since.pop()
@@ -75,7 +91,10 @@ async def main() -> None:
         for i in range(0, len(pcm), FRAME_BYTES):
             if done.is_set():
                 return
-            writer.write(encode_frame(KIND_AUDIO, pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")))
+            frame = pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
+            writer.write(encode_frame(KIND_AUDIO, frame))
+            if any(frame):
+                timeline.append((time.monotonic() - t_start, frame))
             t += 0.02
             await asyncio.sleep(max(0, t - time.monotonic()))
 
@@ -84,8 +103,13 @@ async def main() -> None:
     for path in args.wav:
         print(f"→ илгээж байна: {path}")
         await send_for(load_wav(path))
-        waiting_since[:] = [time.monotonic()]
-        await send_for(SILENCE * int(args.reply_wait / 0.02))
+        asked = time.monotonic()
+        waiting_since[:] = [asked]
+        # Бот хариулж эхлээд, дараа нь --gap сек чимээгүй болтол (эсвэл дээд хязгаар хүртэл) хүлээнэ
+        while not done.is_set() and time.monotonic() - asked < args.reply_wait:
+            await send_for(SILENCE * 5)
+            if last_rx[0] > asked and time.monotonic() - last_rx[0] >= args.gap:
+                break
     if not done.is_set():
         writer.write(encode_frame(KIND_HANGUP))
         await writer.drain()
@@ -98,6 +122,26 @@ async def main() -> None:
         w.setframerate(8000)
         w.writeframes(bytes(received))
     print(f"AI-ийн хариулт хадгалагдлаа: {args.out} ({len(received) / 16000:.1f} сек)")
+    if args.record:
+        save_mix(args.record, timeline)
+
+
+def save_mix(path: str, timeline: list[tuple[float, bytes]]) -> None:
+    """Хоёр талын frame-уудыг ирсэн цагаар нь нэг mono WAV-д байрлуулж холино."""
+    import array
+    end = max((t + len(pcm) / 16000 for t, pcm in timeline), default=0)
+    mix = array.array("i", bytes(4 * (int(end * 8000) + 1)))
+    for t, pcm in timeline:
+        start = int(t * 8000)
+        for k, v in enumerate(array.array("h", pcm)):
+            mix[start + k] += v
+    out = array.array("h", (max(-32768, min(32767, v)) for v in mix))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(out.tobytes())
+    print(f"Бүтэн ярианы бичлэг: {path} ({end:.1f} сек)")
 
 
 if __name__ == "__main__":

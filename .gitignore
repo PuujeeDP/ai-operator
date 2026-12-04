@@ -3,3 +3,4 @@ transcripts/
 __pycache__/
 .pytest_cache/
 *.wav
+*.mp3
