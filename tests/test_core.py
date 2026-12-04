@@ -213,3 +213,49 @@ def test_backchannel_detection():
     assert cs.is_backchannel("За.")
     assert cs.is_backchannel("Тийм ээ")
     assert not cs.is_backchannel("Захиалга")
+
+
+def test_speculative_reply_reused_when_final_matches_partial(tmp_path):
+    script = [["Бямба гарагт ажилладаг.", ToolCall("t", "end_call", {"summary": "x"})]]
+
+    async def scenario(s, w):
+        await FakeSTT.inst.on_partial("бямба гарагт ажилладаг уу")
+        await asyncio.sleep(0.3)                    # урьдчилсан хариулт эхэлсэн
+        assert s.spec is not None and len(brain_calls(s)) == 1
+        await FakeSTT.inst.on_final("Бямба гарагт ажилладаг уу?")  # цэг таслал өөр ч утга ижил
+
+    s, brain, routes, got, cid = run_call(script, scenario, tmp_path)
+    assert len(brain.calls) == 1                    # Claude-ыг дахин дуудаагүй
+    assert brain.calls[0][-1]["content"] == "бямба гарагт ажилладаг уу"
+    assert s.messages[-2] == {"role": "user", "content": "Бямба гарагт ажилладаг уу?"}
+    assert "Бямба гарагт ажилладаг." in s.messages[-1]["content"]
+    assert routes[cid] == "hangup"
+
+
+def test_speculative_reply_dropped_when_final_differs(tmp_path):
+    script = [["Буруу хариулт."], ["Зөв хариулт.", ToolCall("t", "end_call", {"summary": "x"})]]
+
+    async def scenario(s, w):
+        await FakeSTT.inst.on_partial("үнэ төлбөртэй юу")
+        await asyncio.sleep(0.3)
+        await FakeSTT.inst.on_final("Хаана байрладаг вэ?")
+
+    s, brain, routes, got, cid = run_call(script, scenario, tmp_path)
+    assert len(brain.calls) == 2
+    assert brain.calls[1][-1]["content"] == "Хаана байрладаг вэ?"
+    assert "Зөв хариулт." in s.messages[-1]["content"]
+    assert "Буруу" not in " ".join(m["content"] for m in s.messages)
+
+
+def brain_calls(s):
+    return s.brain.calls
+
+
+def test_same_question_tolerates_stt_revisions_but_not_negation():
+    n = cs.norm_text
+    assert cs.same_question(n("Танай дэлгүүр хаана байрлаж байна"), n("Танай дэлгүүр хаана байрладаг вэ?"), 0.8)
+    assert not cs.same_question(n("Танай дэлгүүр үнэ төлбөртэй юм уу"), n("Танай дэлгүүр хаана байрлалтай вэ"), 0.8)
+    assert not cs.same_question(n("захиалгаа цуцалмаар байна"), n("захиалгаа цуцлахгүй байна"), 0.5)
+    assert not cs.same_question(n("хүргэлт үнэтэй юу"), n("хүргэлт үнэгүй юу"), 0.5)
+    assert not cs.same_question(n("сайн байна уу"), n("сайн байна уу та нар бямба гарагт ажилладаг уу"), 0.8)
+    assert not cs.same_question(n("хаана байрлаж байна"), n("хаана байрладаг вэ"), 1.0)

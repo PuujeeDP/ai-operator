@@ -48,6 +48,8 @@ async def main() -> None:
     writer.write(encode_frame(KIND_UUID, uuid.uuid4().bytes))
     received = bytearray()
     done = asyncio.Event()
+    waiting_since: list[float] = []   # харилцагч ярьж дууссан мөч
+    latencies: list[float] = []
 
     async def recv() -> None:
         try:
@@ -55,6 +57,11 @@ async def main() -> None:
                 f = await read_frame(reader)
                 if f.kind == KIND_AUDIO:
                     received.extend(f.payload)
+                    if waiting_since and max(abs(int.from_bytes(f.payload[i:i + 2], "little", signed=True))
+                                             for i in range(0, len(f.payload), 2)) > 500:
+                        lat = time.monotonic() - waiting_since.pop()
+                        latencies.append(lat)
+                        print(f"   ⏱ ярьж дууссанаас бот дуугарах хүртэл: {lat * 1000:.0f}мс")
                 elif f.kind == KIND_HANGUP:
                     print("AI утсаа таслав")
                     break
@@ -77,6 +84,7 @@ async def main() -> None:
     for path in args.wav:
         print(f"→ илгээж байна: {path}")
         await send_for(load_wav(path))
+        waiting_since[:] = [time.monotonic()]
         await send_for(SILENCE * int(args.reply_wait / 0.02))
     if not done.is_set():
         writer.write(encode_frame(KIND_HANGUP))

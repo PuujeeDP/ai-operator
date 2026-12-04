@@ -47,6 +47,10 @@ class Settings:
     language: str = _env("LANGUAGE", "mn")
     # Хэрэглэгч хэдэн секунд чимээгүй болоход ээлж дууссанд тооцох вэ
     end_of_turn_silence: float = _float("END_OF_TURN_SILENCE", 0.6)
+    # Харилцагч ийм удаан (сек) зогсмогц хариултыг урьдчилан бэлдэж эхэлнэ. 0 = унтраах
+    speculative_delay: float = _float("SPECULATIVE_DELAY", 0.1)
+    # Завсрын ба эцсийн текст хэр төстэй бол урьдчилсан хариултыг ашиглах вэ (1 = яг ижил байх ёстой)
+    speculative_match: float = _float("SPECULATIVE_MATCH", 0.8)
 
     # Оператор
     operator_name: str = _env("OPERATOR_NAME", "Сараа")

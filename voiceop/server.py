@@ -45,7 +45,16 @@ async def main() -> None:
     # Байнга хэлэх үгсийг урьдчилан үүсгэнэ — эхний дуудлага ч хурдан
     log.info("Дуут кэш бэлдэж байна…")
     warm = [settings.greeting_text(), REPROMPT, IDLE_GOODBYE, *FILLERS]
-    await asyncio.gather(*(cache.get(t) for t in warm))
+    # ElevenLabs багцууд зэрэг хүсэлтийн хязгаартай (жишээ нь 3) — 2-оос илүүг зэрэг явуулахгүй
+    limit = asyncio.Semaphore(2)
+
+    async def warm_one(text: str) -> bool:
+        async with limit:
+            return bool(await cache.get(text))
+
+    ok = await asyncio.gather(*(warm_one(t) for t in warm))
+    if not all(ok):
+        log.warning("Кэшийн %d/%d хэллэг үүссэнгүй — дуудлагын үед дахин оролдоно", ok.count(False), len(ok))
     log.info("Бэлэн.")
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

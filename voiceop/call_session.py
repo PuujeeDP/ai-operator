@@ -15,6 +15,8 @@ import json
 import logging
 import random
 import time
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 
@@ -31,9 +33,9 @@ from .audiosocket import (
     read_frame,
 )
 from .config import Settings
-from .llm import Brain, ToolCall
+from .llm import Brain
+from .reply import Reply
 from .stt import ScribeRealtimeSTT
-from .text_chunker import SentenceChunker
 from .tts import AudioCache, ElevenLabsTTS
 
 log = logging.getLogger("call")
@@ -48,6 +50,49 @@ BACKCHANNELS = {
 def is_backchannel(text: str) -> bool:
     norm = "".join(ch for ch in text.lower() if ch.isalpha() or ch == " ").strip()
     return norm in BACKCHANNELS
+
+
+def norm_text(text: str) -> str:
+    """Завсрын ба эцсийн текстийг харьцуулахад: том жижиг үсэг, цэг таслалыг үл тооно."""
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in text.lower()).split())
+
+
+_NEGATION = ("гүй", "үгүй", "биш", "битгий", "бүү")
+
+
+def _negations(text: str) -> int:
+    return sum(w.endswith(_NEGATION) or w in _NEGATION for w in text.split())
+
+
+def same_question(a: str, b: str, threshold: float) -> bool:
+    """Завсрын (a) ба эцсийн (b) текст нэг асуулт мөн эсэх (хоёул norm_text-ээр).
+
+    Scribe эцсийн хувилбартаа ганц хоёр үг засдаг ("байрлаж байна" → "байрладаг вэ"),
+    тиймээс ойролцоо тохирлыг зөвшөөрнө. Гэхдээ "цуцалмаар" / "цуцлахгүй" шиг үгүйсгэл
+    зөрвөл хэчнээн төстэй ч өөр асуулт гэж үзнэ.
+    """
+    if a == b:
+        return True
+    if threshold >= 1 or _negations(a) != _negations(b):
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= threshold
+
+
+def with_user(messages: list[dict], text: str) -> list[dict]:
+    """CallSession._add("user", …)-тэй ижил дүрмээр шинэ жагсаалт буцаана (эхийг өөрчлөхгүй)."""
+    out = [dict(m) for m in messages]
+    if out and out[-1]["role"] == "user":
+        out[-1]["content"] += " " + text
+    else:
+        out.append({"role": "user", "content": text})
+    return out
+
+
+@dataclass
+class Speculation:
+    key: str                 # norm_text(харилцагчийн текст)
+    base: list[dict]         # эхлэх үеийн түүх — өөрчлөгдсөн бол ашиглахгүй
+    reply: Reply
 
 
 FILLERS = ["Түр хүлээгээрэй.", "За, нэг харъя.", "Мм, тэгье."]
@@ -89,6 +134,9 @@ class CallSession:
         self.reprompts = 0
         self.closing = False
         self.transcript_path: Optional[Path] = None
+        self.spec: Optional[Speculation] = None
+        self._spec_timer: Optional[asyncio.Task] = None
+        self._spec_timer_key = ""
 
     # ------------------------------------------------------------------ I/O
     def _send(self, data: bytes) -> None:
@@ -149,6 +197,7 @@ class CallSession:
         finally:
             self.closing = True
             watchdog.cancel()
+            self._drop_spec()
             if self.response_task:
                 self.response_task.cancel()
             await self.player.stop()
@@ -166,6 +215,8 @@ class CallSession:
         if (self._bot_busy() and len(text) >= self.cfg.barge_in_min_chars
                 and not is_backchannel(text)):
             await self.barge_in()
+        if not self._bot_busy():
+            self._schedule_spec(text)
 
     async def on_final(self, text: str) -> None:
         if self.closing:
@@ -174,6 +225,7 @@ class CallSession:
         self.reprompts = 0
         if self._bot_busy() and is_backchannel(text):
             self._log("user(backchannel)", text)
+            self._drop_spec()
             return
         self._log("user", text)
         await self.barge_in()
@@ -200,48 +252,91 @@ class CallSession:
                 pass
         self.player.clear()
 
+    # -------------------------------------------------------- speculation
+    def _drop_spec(self) -> None:
+        if self._spec_timer:
+            self._spec_timer.cancel()
+            self._spec_timer = None
+        self._spec_timer_key = ""
+        if self.spec:
+            self.spec.reply.cancel()
+            self.spec = None
+
+    def _schedule_spec(self, partial: str) -> None:
+        """Харилцагч түр зогсмогц завсрын текстээр хариултыг урьдчилан бэлдэж эхэлнэ."""
+        if self.cfg.speculative_delay <= 0 or self.closing:
+            return
+        full = (self.pending_user + " " + partial).strip()
+        key = norm_text(full)
+        if (self.spec and self.spec.key == key) or self._spec_timer_key == key:
+            return  # ижил текст — аль хэдийн бэлдэж байна
+        self._drop_spec()
+        self._spec_timer_key = key
+        self._spec_timer = asyncio.create_task(self._start_spec_later(full, key))
+
+    async def _start_spec_later(self, full: str, key: str) -> None:
+        await asyncio.sleep(self.cfg.speculative_delay)
+        self._spec_timer = None
+        self._spec_timer_key = ""
+        if self.closing or self._bot_busy():
+            return
+        base = [dict(m) for m in self.messages]
+        self.spec = Speculation(key, base, Reply(self.brain, self.tts, with_user(base, full)))
+
+    def _take_spec(self, user_text: str) -> Optional[Reply]:
+        spec = self.spec
+        self.spec = None
+        self._drop_spec()
+        if (spec and spec.base == self.messages
+                and same_question(spec.key, norm_text(user_text), self.cfg.speculative_match)):
+            return spec.reply
+        if spec:
+            spec.reply.cancel()
+            log.info("[%s] урьдчилсан хариулт таарсангүй: %r ≠ %r", self.uuid[:8],
+                     spec.key, norm_text(user_text))
+        return None
+
     # ----------------------------------------------------------- respond
     async def respond(self) -> None:
+        t_commit = time.monotonic()
         user_text, self.pending_user = self.pending_user, ""
+        reply = self._take_spec(user_text)
+        speculative = reply is not None
         self._add("user", user_text)
+        if reply is None:
+            reply = Reply(self.brain, self.tts, list(self.messages))
         self.heard = []
-        full_text: list[str] = []
-        tools: list[ToolCall] = []
-        sentences: asyncio.Queue[Optional[str]] = asyncio.Queue()
         first_audio = asyncio.Event()
         completed = False
 
-        async def produce() -> None:
-            chunker = SentenceChunker()
-            try:
-                async for ev in self.brain.respond(list(self.messages)):
-                    if isinstance(ev, ToolCall):
-                        tools.append(ev)
-                        continue
-                    for s in chunker.push(ev):
-                        await sentences.put(s)
-                for s in chunker.flush():
-                    await sentences.put(s)
-            finally:
-                await sentences.put(None)
+        def log_latency() -> None:
+            parts = [f"{k}={(v - t_commit) * 1000:+.0f}мс" for k, v in reply.marks.items()]
+            parts.append(f"тоглосон={(time.monotonic() - t_commit) * 1000:+.0f}мс")
+            log.info("[%s] хоцролт (ээлж дууссанаас)%s: %s", self.uuid[:8],
+                     " [урьдчилсан]" if speculative else "", " ".join(parts))
 
         async def speak() -> None:
-            prev = self.messages[-2]["content"] if len(self.messages) >= 2 else ""
-            while (s := await sentences.get()) is not None:
-                full_text.append(s)
+            while (item := await reply.items.get()) is not None:
+                s, audio = item
                 seg = self.player.open_segment(on_done=lambda s=s: self.heard.append(s))
                 try:
-                    async for pcm in self.tts.stream(s, previous_text=" ".join([prev] + full_text[:-1])):
+                    while (pcm := await audio.get()) is not None:
+                        if not first_audio.is_set():
+                            first_audio.set()
+                            log_latency()
                         seg.feed(pcm)
                         self.player.poke()
-                        first_audio.set()
                 finally:
                     seg.close()
                     self.player.poke()
+            if reply.error:
+                raise reply.error
 
         async def filler() -> None:
+            # Өгүүлбэр бэлэн болсон бол дуу ~300мс-д гарна — filler хэлбэл жинхэнэ
+            # хариулт filler-ийн араас хойшилно, тиймээс хэлэхгүй.
             try:
-                await asyncio.wait_for(first_audio.wait(), self.cfg.filler_after)
+                await asyncio.wait_for(reply.has_sentence.wait(), self.cfg.filler_after)
             except asyncio.TimeoutError:
                 text = random.choice(FILLERS)
                 self.player.play(await self.cache.get(text), front=True,
@@ -249,7 +344,7 @@ class CallSession:
 
         filler_task = asyncio.create_task(filler())
         try:
-            await asyncio.gather(produce(), speak())
+            await speak()
             await self.player.wait_idle()
             completed = True
         except asyncio.CancelledError:
@@ -258,6 +353,7 @@ class CallSession:
             log.exception("Хариулт үүсгэхэд алдаа")
             self.player.play(await self.cache.get("Уучлаарай, дахиад хэлээд өгөөч?"))
         finally:
+            reply.cancel()
             filler_task.cancel()
             # Зөвхөн харилцагчийн бодитоор сонссон хэсгийг түүхэнд бичнэ
             said = " ".join(self.heard)
@@ -268,7 +364,7 @@ class CallSession:
                 self._log("bot", said)
 
         if completed:
-            for t in tools:
+            for t in reply.tools:
                 self._log("tool", f"{t.name} {json.dumps(t.input, ensure_ascii=False)}")
                 if t.name == "transfer_to_human":
                     await self.finish("transfer")

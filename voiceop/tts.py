@@ -70,6 +70,9 @@ class AudioCache:
         self._store: dict[str, bytes] = {}
 
     async def get(self, text: str) -> bytes:
-        if text not in self._store:
-            self._store[text] = await self.tts.synthesize(text)
-        return self._store[text]
+        if text in self._store:
+            return self._store[text]
+        pcm = await self.tts.synthesize(text)
+        if pcm:  # алдаа гарвал хоосон дууг кэшлэхгүй — дараагийн удаа дахин оролдоно
+            self._store[text] = pcm
+        return pcm

@@ -20,8 +20,8 @@ log = logging.getLogger("stt")
 
 TextCallback = Callable[[str], Awaitable[None]]
 
-# 100мс тутамд нэг удаа илгээнэ (20мс-ийн 5 frame) — мессежийн тоог багасгана
-SEND_BATCH_BYTES = 1600
+# 40мс тутамд нэг удаа илгээнэ (20мс-ийн 2 frame) — хоцролт ба мессежийн тооны тэнцвэр
+SEND_BATCH_BYTES = 640
 
 
 class ScribeRealtimeSTT:
