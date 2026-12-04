@@ -58,6 +58,7 @@ class SentenceChunker:
 
 def clean(text: str) -> str:
     """Утсаар уншихад хэрэггүй markdown тэмдэгтүүдийг арилгана."""
+    text = re.sub(r"<[^>]*>", "", text)  # дотоод XML таг дуугаар уншигдахгүй
     text = re.sub(r"[*_#`>\[\]]", "", text)
     text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
     return re.sub(r"\s+", " ", text).strip()

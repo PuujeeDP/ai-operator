@@ -33,7 +33,7 @@ class Settings:
     # Claude (ярианы тархи)
     anthropic_api_key: str = _env("ANTHROPIC_API_KEY")
     llm_model: str = _env("LLM_MODEL", "claude-haiku-5-5")
-    llm_max_tokens: int = int(_env("LLM_MAX_TOKENS", "300"))
+    llm_max_tokens: int = int(_env("LLM_MAX_TOKENS", "600"))
 
     # ElevenLabs (сонсох + ярих)
     elevenlabs_api_key: str = _env("ELEVENLABS_API_KEY")

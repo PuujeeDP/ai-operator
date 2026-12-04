@@ -6,6 +6,7 @@ eleven_v4_turbo нь монгол хэл дэмждэг, ~100мс хоцролт
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import AsyncIterator
 
@@ -17,15 +18,36 @@ log = logging.getLogger("tts")
 
 
 class ElevenLabsTTS:
+    BASE_URL = "https://api.elevenlabs.io"
+    # Өгөгдөл ийм удаан (сек) ирэхгүй бол урсгал гацсан гэж үзнэ. Үгүй бол өгүүлбэрийн
+    # сегмент хаагдахгүй, тоглуулагч үүрд хүлээж бот чимээгүй болдог.
+    READ_TIMEOUT = 3.0
+
     def __init__(self, cfg: Settings, session: aiohttp.ClientSession):
         self.cfg = cfg
         self.http = session
 
     async def stream(self, text: str, previous_text: str = "") -> AsyncIterator[bytes]:
-        url = (
-            f"https://api.elevenlabs.io/v1/text-to-speech/{self.cfg.voice_id}/stream"
-            "?output_format=pcm_8000"
-        )
+        """Нэг өгүүлбэрийн PCM. Гацвал эсвэл холболт тасарвал алдааг логлоод зогсоно.
+
+        Нэг ч байт ирээгүй байхад гацсан бол нэг удаа дахин оролдоно (дууны
+        дунд тасарсан бол дахин эхлүүлбэл давхардана — тиймээс тэр үед зогсоно).
+        """
+        for attempt in (1, 2):
+            sent = False
+            try:
+                async for pcm in self._stream_once(text, previous_text):
+                    sent = True
+                    yield pcm
+                return
+            except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+                log.error("TTS урсгал тасарлаа (%s, оролдлого %d, дуу эхэлсэн=%s): %.40s…",
+                          type(e).__name__, attempt, sent, text)
+                if sent:
+                    return
+
+    async def _stream_once(self, text: str, previous_text: str) -> AsyncIterator[bytes]:
+        url = f"{self.BASE_URL}/v1/text-to-speech/{self.cfg.voice_id}/stream?output_format=pcm_8000"
         body = {
             "text": text,
             "model_id": self.cfg.tts_model,
@@ -41,7 +63,8 @@ class ElevenLabsTTS:
         if previous_text:
             body["previous_text"] = previous_text[-500:]
         headers = {"xi-api-key": self.cfg.elevenlabs_api_key, "Content-Type": "application/json"}
-        async with self.http.post(url, json=body, headers=headers) as resp:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=self.READ_TIMEOUT)
+        async with self.http.post(url, json=body, headers=headers, timeout=timeout) as resp:
             if resp.status != 200:
                 err = await resp.text()
                 log.error("TTS алдаа %s: %s", resp.status, err[:300])

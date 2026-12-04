@@ -259,3 +259,48 @@ def test_same_question_tolerates_stt_revisions_but_not_negation():
     assert not cs.same_question(n("хүргэлт үнэтэй юу"), n("хүргэлт үнэгүй юу"), 0.5)
     assert not cs.same_question(n("сайн байна уу"), n("сайн байна уу та нар бямба гарагт ажилладаг уу"), 0.8)
     assert not cs.same_question(n("хаана байрлаж байна"), n("хаана байрладаг вэ"), 1.0)
+    # STT завсрын текстийн төгсгөлд утгагүй үг нэмсэн — эхлэл ижил ч өөр гэж үзнэ
+    assert not cs.same_question(
+        n("сайн байна уу би кодны хүсэлт хэлгээгээ төлбөрөө төлсөн гэтэл код нь үгүй байна тэгэхээр т"),
+        n("Сайн байна уу? Би кодны хүсэлт хэлгээгээ төлбөрөө төлсөн, гэтэл код ирэхгүй байна."), 0.8)
+
+
+def test_clean_strips_xml_tags():
+    assert clean("За <thinking>дотоод</thinking>ойлголоо") == "За дотоодойлголоо"
+
+
+def test_tts_stall_is_cut_and_retried_only_before_audio():
+    from aiohttp import web
+    import aiohttp
+    from voiceop.tts import ElevenLabsTTS
+
+    async def go():
+        calls = {"n": 0}
+
+        async def handler(req):
+            calls["n"] += 1
+            resp = web.StreamResponse()
+            await resp.prepare(req)
+            if calls["n"] == 1:
+                await asyncio.sleep(1)           # 1-р оролдлого: юу ч өгөхгүй гацна → дахин оролдоно
+            else:
+                await resp.write(b"\x01\x00" * 80)
+                await asyncio.sleep(1)           # 2-р оролдлого: дуу эхлээд гацна → зогсоно
+            return resp
+
+        app = web.Application()
+        app.router.add_post("/v1/text-to-speech/{v}/stream", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession() as http:
+            tts = ElevenLabsTTS(settings, http)
+            tts.BASE_URL, tts.READ_TIMEOUT = f"http://127.0.0.1:{port}", 0.2
+            got = [pcm async for pcm in tts.stream("сайн уу")]
+        await runner.cleanup()
+        return calls["n"], b"".join(got)
+
+    n, audio = asyncio.run(go())
+    assert n == 2 and len(audio) == 160

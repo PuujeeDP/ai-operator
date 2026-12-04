@@ -9,6 +9,7 @@ from typing import AsyncIterator, Union
 from anthropic import AsyncAnthropic
 
 from .config import Settings
+from .kb import HelpCenter, format_context
 
 log = logging.getLogger("llm")
 
@@ -70,6 +71,21 @@ class Brain:
         self.cfg = cfg
         self.client = AsyncAnthropic(api_key=cfg.anthropic_api_key)
         self.system = build_system_prompt(cfg)
+        self.kb = HelpCenter.load(cfg.knowledge_dir / "help_center.json")
+
+    def system_blocks(self, messages: list[dict]) -> list[dict]:
+        """Кэшлэгдсэн үндсэн промпт + энэ ээлжийн асуултад хамаатай заавар (кэшийн араас)."""
+        blocks = [{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}]
+        if self.kb:
+            users = [m["content"] for m in messages if m["role"] == "user"]
+            # Сүүлийн хоёр асуулт — "тэгээд дараа нь яах вэ?" гэх мэт үргэлжлэлд өмнөх сэдэв хэрэгтэй
+            found = self.kb.search(" ".join(users[-2:]))
+            if found:
+                blocks.append({"type": "text", "text": (
+                    "# ХОЛБОГДОХ ЗААВАР (help.magicfinance.mn-ээс энэ асуултад хайж олсон)\n"
+                    "Асуултад хамаатай бол эндээс хариул. Хамааралгүй бол үл тоо.\n\n"
+                    + format_context(found))})
+        return blocks
 
     async def respond(self, messages: list[dict]) -> AsyncIterator[Event]:
         """Текстийн хэсгүүд (str), дараа нь шаардлагатай бол ToolCall-ууд гаргана."""
@@ -77,7 +93,10 @@ class Brain:
             model=self.cfg.llm_model,
             max_tokens=self.cfg.llm_max_tokens,
             # Системийн промптыг кэшлэвэл дуудлага бүрт хурдан, хямд болно
-            system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
+            system=self.system_blocks(messages),
+            # Haiku 5.5 анхнаасаа бодож (adaptive thinking) хариулдаг — эхний үг 2.5–4с болдог.
+            # Утасны ярианд ~0.6с хэрэгтэй тул бодолтыг унтраана (effort medium-тэй хамт зөвшөөрөгдөнө).
+            thinking={"type": "disabled"},
             messages=messages,
             tools=TOOLS,
         ) as stream:

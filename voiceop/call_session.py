@@ -75,6 +75,11 @@ def same_question(a: str, b: str, threshold: float) -> bool:
         return True
     if threshold >= 1 or _negations(a) != _negations(b):
         return False
+    # Эхлэл ижил урт өгүүлбэрт тэмдэгтийн төстэй байдал өндөр гардаг тул нэмэгдсэн,
+    # солигдсон үгсийг тусад нь тоолно (нөхцөл залгаврыг үл тоох үүднээс эхний 5 үсгээр)
+    wa, wb = {w[:5] for w in a.split()}, {w[:5] for w in b.split()}
+    if len(wa - wb) > 2 or len(wb - wa) > 2:
+        return False
     return SequenceMatcher(None, a, b).ratio() >= threshold
 
 
@@ -289,6 +294,9 @@ class CallSession:
         self._drop_spec()
         if (spec and spec.base == self.messages
                 and same_question(spec.key, norm_text(user_text), self.cfg.speculative_match)):
+            if spec.key != norm_text(user_text):
+                log.info("[%s] урьдчилсан хариулт ойролцоо тохирлоор: %r ≈ %r", self.uuid[:8],
+                         spec.key, norm_text(user_text))
             return spec.reply
         if spec:
             spec.reply.cancel()
