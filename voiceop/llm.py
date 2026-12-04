@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import AsyncIterator, Union
 
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, BadRequestError
 
 from .config import Settings
 from .kb import HelpCenter, format_context
@@ -87,22 +87,38 @@ class Brain:
                     + format_context(found))})
         return blocks
 
+    # Haiku 5.5 анхнаасаа бодож (adaptive thinking) хариулдаг — эхний үг 2.5–4с болдог.
+    # Утасны ярианд хурд хэрэгтэй тул бодолтыг унтраана. Sonnet 5.5 зэрэг зарим загвар
+    # "disabled"-ийг хүлээж авдаггүй, оронд нь "between_tools" шаарддаг — алдаанаас нь танина.
+    _thinking: dict[str, dict] = {}   # загвар → thinking параметр
+
     async def respond(self, messages: list[dict]) -> AsyncIterator[Event]:
         """Текстийн хэсгүүд (str), дараа нь шаардлагатай бол ToolCall-ууд гаргана."""
-        async with self.client.messages.stream(
-            model=self.cfg.llm_model,
-            max_tokens=self.cfg.llm_max_tokens,
-            # Системийн промптыг кэшлэвэл дуудлага бүрт хурдан, хямд болно
-            system=self.system_blocks(messages),
-            # Haiku 5.5 анхнаасаа бодож (adaptive thinking) хариулдаг — эхний үг 2.5–4с болдог.
-            # Утасны ярианд ~0.6с хэрэгтэй тул бодолтыг унтраана (effort medium-тэй хамт зөвшөөрөгдөнө).
-            thinking={"type": "disabled"},
-            messages=messages,
-            tools=TOOLS,
-        ) as stream:
+        try:
+            stream_cm = self.client.messages.stream(
+                model=self.cfg.llm_model,
+                max_tokens=self.cfg.llm_max_tokens,
+                # Системийн промптыг кэшлэвэл дуудлага бүрт хурдан, хямд болно
+                system=self.system_blocks(messages),
+                thinking=self._thinking.get(self.cfg.llm_model, {"type": "disabled"}),
+                messages=messages,
+                tools=TOOLS,
+            )
+            stream = await stream_cm.__aenter__()
+        except BadRequestError as e:
+            if "between_tools" not in str(e) or self.cfg.llm_model in self._thinking:
+                raise
+            log.info("%s: бодолтыг унтраахдаа between_tools ашиглана", self.cfg.llm_model)
+            Brain._thinking[self.cfg.llm_model] = {"type": "between_tools"}
+            async for ev in self.respond(messages):
+                yield ev
+            return
+        try:
             async for text in stream.text_stream:
                 yield text
             final = await stream.get_final_message()
+        finally:
+            await stream_cm.__aexit__(None, None, None)
         for block in final.content:
             if block.type == "tool_use":
                 yield ToolCall(block.id, block.name, dict(block.input))
