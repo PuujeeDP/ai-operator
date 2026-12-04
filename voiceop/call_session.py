@@ -209,7 +209,9 @@ class CallSession:
             await self.stt.close()
             if not self.writer.is_closing():
                 self.writer.close()
-            log.info("Дуудлага дууслаа %s (%.0f сек)", self.uuid, time.monotonic() - self.started)
+            log.info("Дуудлага дууслаа %s (%.0f сек, өгүүлбэр дундах дуу тасалдал: %d удаа, %.0fмс)",
+                     self.uuid, time.monotonic() - self.started,
+                     self.player.underflows, self.player.underflow_ms)
 
     # --------------------------------------------------------- STT events
     def _bot_busy(self) -> bool:

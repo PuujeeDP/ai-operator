@@ -77,6 +77,9 @@ class AudioPlayer:
         self._task: Optional[asyncio.Task] = None
         self.last_audio_end = time.monotonic()
         self.frames_sent = 0
+        # Өгүүлбэр тоглож байхад TTS-ийн өгөгдөл дутсан (утсанд үг тасалдаж сонсогдоно)
+        self.underflows = 0
+        self.underflow_ms = 0.0
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -168,7 +171,11 @@ class AudioPlayer:
                 continue
             else:
                 # Стрим үргэлжилж байгаа ч өгөгдөл хүрэлцэхгүй — түр хүлээнэ
+                waited = time.monotonic()
                 await self._sleep_or_wake(0.02)
+                if seg.started and self._queue and self._queue[0] is seg:
+                    self.underflows += 1
+                    self.underflow_ms += (time.monotonic() - waited) * 1000
                 next_t = time.monotonic()
                 continue
 

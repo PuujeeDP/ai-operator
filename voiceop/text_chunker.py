@@ -36,15 +36,14 @@ class SentenceChunker:
         return [piece] if piece else []
 
     def _take(self) -> str | None:
-        m = _SENTENCE_END.search(self.buf)
-        if m:
+        # Цэвэрлэгээний дараа хоосон болсон өгүүлбэрийг ("Сайн яваарай." гэх мэт) алгасаад үргэлжлүүлнэ
+        while m := _SENTENCE_END.search(self.buf):
             end = m.end()
             piece, self.buf = self.buf[:end], self.buf[end:]
             piece = clean(piece)
             if piece:
                 self.emitted += 1
                 return piece
-            return None
         # Эхний хэсэг: таслалаар эрт таслах (хоцролт багасгах)
         limit = self.first_min if self.emitted == 0 else self.soft_max
         if len(self.buf) >= limit:
@@ -53,8 +52,10 @@ class SentenceChunker:
                 end = breaks[-1].end()
                 if end >= min(limit, 12):
                     piece, self.buf = self.buf[:end], self.buf[end:]
-                    self.emitted += 1
-                    return clean(piece)
+                    piece = clean(piece)
+                    if piece:
+                        self.emitted += 1
+                        return piece
         return None
 
 
@@ -84,10 +85,20 @@ def fix_mixed_script(text: str) -> str:
     return _MIXED.sub(lambda m: _LAT_RUN.sub(_translit, m.group(0)), text)
 
 
+# Компани "Сайн яваарай" гэж үдэхгүй — Claude нэмчихвэл хасна
+_SAIN_YAVAARAI = re.compile(r"([,.!]?)\s*(?:Та\s+)?[Сс]айн\s+яваарай([.!]?)")
+
+
+def _drop_sain_yavaarai(m: re.Match) -> str:
+    before, after = m.group(1), m.group(2)
+    return (after or ".") if before == "," else before
+
+
 def clean(text: str) -> str:
     """Утсаар уншихад хэрэггүй markdown тэмдэгтүүдийг арилгана."""
     text = verbalize(text)  # утас, дансны дугаарыг дуудах үг болгоно ([[…]]-г арилгахаас өмнө)
     text = fix_mixed_script(text)
+    text = _SAIN_YAVAARAI.sub(_drop_sain_yavaarai, text)
     text = re.sub(r"<[^>]*>", "", text)  # дотоод XML таг дуугаар уншигдахгүй
     text = re.sub(r"[*_#`>\[\]]", "", text)
     text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)

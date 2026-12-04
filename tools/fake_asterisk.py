@@ -60,7 +60,7 @@ async def main() -> None:
     waiting_since: list[float] = []   # харилцагч ярьж дууссан мөч
     latencies: list[float] = []
     t_start = time.monotonic()
-    timeline: list[tuple[float, bytes]] = []   # (секунд, PCM) — хоёр талын бичлэг
+    timeline: list[tuple[str, float, bytes]] = []   # (тал, секунд, PCM) — хоёр талын бичлэг
     last_rx = [0.0]                              # ботын сүүлийн дуут frame-ийн цаг
 
     async def recv() -> None:
@@ -70,7 +70,7 @@ async def main() -> None:
                 if f.kind == KIND_AUDIO:
                     received.extend(f.payload)
                     now = time.monotonic()
-                    timeline.append((now - t_start, f.payload))
+                    timeline.append(("bot", now - t_start, f.payload))
                     if any(f.payload):
                         last_rx[0] = now
                     if waiting_since and max(abs(int.from_bytes(f.payload[i:i + 2], "little", signed=True))
@@ -94,7 +94,7 @@ async def main() -> None:
             frame = pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
             writer.write(encode_frame(KIND_AUDIO, frame))
             if any(frame):
-                timeline.append((time.monotonic() - t_start, frame))
+                timeline.append(("caller", time.monotonic() - t_start, frame))
             t += 0.02
             await asyncio.sleep(max(0, t - time.monotonic()))
 
@@ -126,13 +126,24 @@ async def main() -> None:
         save_mix(args.record, timeline)
 
 
-def save_mix(path: str, timeline: list[tuple[float, bytes]]) -> None:
-    """Хоёр талын frame-уудыг ирсэн цагаар нь нэг mono WAV-д байрлуулж холино."""
+def save_mix(path: str, timeline: list[tuple[str, float, bytes]]) -> None:
+    """Хоёр талын яриаг нэг mono WAV-д холино.
+
+    TCP хэд хэдэн frame-ийг нэг дор хүргэдэг тул ирсэн цагаар нь байрлуулбал
+    frame-ууд давхцаж шажигнана. Тиймээс тал бүрийн frame-ийг өмнөхийнх нь араас
+    залгаж байрлуулна; 100мс-ээс урт жинхэнэ завсар гарвал ирсэн цагийг нь авна.
+    """
     import array
-    end = max((t + len(pcm) / 16000 for t, pcm in timeline), default=0)
-    mix = array.array("i", bytes(4 * (int(end * 8000) + 1)))
-    for t, pcm in timeline:
-        start = int(t * 8000)
+    placed: list[tuple[int, bytes]] = []
+    cursor: dict[str, float] = {}
+    for who, t, pcm in timeline:
+        cur = cursor.get(who, -1.0)
+        at = cur if 0 <= t - cur < 0.1 or t < cur else t
+        placed.append((int(round(at * 8000)), pcm))
+        cursor[who] = at + len(pcm) / 16000
+    end = max((start + len(pcm) // 2 for start, pcm in placed), default=0)
+    mix = array.array("i", bytes(4 * (end + 1)))
+    for start, pcm in placed:
         for k, v in enumerate(array.array("h", pcm)):
             mix[start + k] += v
     out = array.array("h", (max(-32768, min(32767, v)) for v in mix))
@@ -141,8 +152,7 @@ def save_mix(path: str, timeline: list[tuple[float, bytes]]) -> None:
         w.setsampwidth(2)
         w.setframerate(8000)
         w.writeframes(out.tobytes())
-    print(f"Бүтэн ярианы бичлэг: {path} ({end:.1f} сек)")
-
+    print(f"Бүтэн ярианы бичлэг: {path} ({end / 8000:.1f} сек)")
 
 if __name__ == "__main__":
     asyncio.run(main())
